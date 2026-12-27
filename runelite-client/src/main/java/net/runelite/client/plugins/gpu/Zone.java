@@ -77,23 +77,30 @@ class Zone
 
 	final List<AlphaModel> alphaModels = new ArrayList<>(0);
 
-	void init(VBO o, VBO a)
+	void setBuffers(VBO o, VBO a)
 	{
 		assert glVao == 0;
 		assert glVaoA == 0;
 
-		if (o != null)
+		vboO = o;
+		vboA = a;
+	}
+
+	void initialize()
+	{
+		assert glVao == 0;
+		assert glVaoA == 0;
+
+		if (vboO != null)
 		{
-			vboO = o;
 			glVao = glGenVertexArrays();
-			setupVao(glVao, o.bufId);
+			setupVao(glVao, vboO.bufId);
 		}
 
-		if (a != null)
+		if (vboA != null)
 		{
-			vboA = a;
 			glVaoA = glGenVertexArrays();
-			setupVao(glVaoA, a.bufId);
+			setupVao(glVaoA, vboA.bufId);
 		}
 	}
 

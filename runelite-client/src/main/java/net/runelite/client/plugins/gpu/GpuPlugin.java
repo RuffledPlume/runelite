@@ -36,10 +36,7 @@ import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.CountDownLatch;
+import java.util.*;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
 import lombok.extern.slf4j.Slf4j;
@@ -135,6 +132,7 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 
 	private Canvas canvas;
 	private AWTContext awtContext;
+	private AWTContext awtContextMapLoading;
 	private Callback debugCallback;
 
 	private boolean lwjglInitted = false;
@@ -249,6 +247,7 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 	private SceneContext[] subs;
 	private Zone[][] nextZones;
 	private Map<Integer, Integer> nextRoofChanges;
+	private final List<Zone> deferredFreeZones = new ArrayList<>();
 
 	// Uniforms
 	private int uniUseFog;
@@ -459,6 +458,12 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 				shutdownVao();
 				shutdownBuffers();
 				shutdownFbo();
+			}
+
+			if(awtContextMapLoading != null)
+			{
+				awtContextMapLoading.destroy();
+				awtContextMapLoading = null;
 			}
 
 			if (awtContext != null)
@@ -1420,7 +1425,8 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 					a.map();
 				}
 
-				zone.init(o, a);
+				zone.setBuffers(o, a);
+				zone.initialize();
 
 				clientUploader.uploadZone(scene, zone, x, z);
 
@@ -1667,6 +1673,13 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 	@Override
 	public void loadScene(WorldView worldView, Scene scene)
 	{
+		if (awtContextMapLoading == null)
+		{
+			awtContextMapLoading = awtContext.createSharedContext();
+			awtContextMapLoading.makeCurrent();
+			GL.createCapabilities();
+		}
+
 		if (scene.getWorldViewId() != WorldView.TOPLEVEL)
 		{
 			loadSubScene(worldView, scene);
@@ -1678,33 +1691,18 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 			log.debug("Double zone load!");
 			// The previous scene load just gets dropped, this is uncommon and requires a back to back map build packet
 			// while having the first load take more than a full server cycle to complete
-			CountDownLatch latch = new CountDownLatch(1);
-			clientThread.invoke(() ->
+			for (int x = 0; x < NUM_ZONES; ++x)
 			{
-				for (int x = 0; x < NUM_ZONES; ++x)
+				for (int z = 0; z < NUM_ZONES; ++z)
 				{
-					for (int z = 0; z < NUM_ZONES; ++z)
+					Zone zone = nextZones[x][z];
+					assert !zone.cull;
+					// anything initialized is a reused zone and so shouldn't be freed
+					if (!zone.initialized)
 					{
-						Zone zone = nextZones[x][z];
-						assert !zone.cull;
-						// anything initialized is a reused zone and so shouldn't be freed
-						if (!zone.initialized)
-						{
-							zone.unmap();
-							zone.initialized = true;
-							zone.free();
-						}
+						deferredFreeZones.add(zone);
 					}
 				}
-				latch.countDown();
-			});
-			try
-			{
-				latch.await();
-			}
-			catch (InterruptedException e)
-			{
-				throw new RuntimeException(e);
 			}
 			nextZones = null;
 			nextRoofChanges = null;
@@ -1873,53 +1871,6 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 			lena, (lena * Zone.VERT_SIZE * 3) / 1024);
 
 		// allocate buffers for zones which require upload
-		CountDownLatch latch = new CountDownLatch(1);
-		clientThread.invoke(() ->
-		{
-			for (int x = 0; x < Constants.EXTENDED_SCENE_SIZE >> 3; ++x)
-			{
-				for (int z = 0; z < Constants.EXTENDED_SCENE_SIZE >> 3; ++z)
-				{
-					Zone zone = newZones[x][z];
-
-					if (zone.initialized)
-					{
-						continue;
-					}
-
-					VBO o = null, a = null;
-					int sz = zone.sizeO * Zone.VERT_SIZE * 3;
-					if (sz > 0)
-					{
-						o = new VBO(sz);
-						o.init(GL_STATIC_DRAW);
-						o.map();
-					}
-
-					sz = zone.sizeA * Zone.VERT_SIZE * 3;
-					if (sz > 0)
-					{
-						a = new VBO(sz);
-						a.init(GL_STATIC_DRAW);
-						a.map();
-					}
-
-					zone.init(o, a);
-				}
-			}
-
-			latch.countDown();
-		});
-		try
-		{
-			latch.await();
-		}
-		catch (InterruptedException e)
-		{
-			throw new RuntimeException(e);
-		}
-
-		// upload zones
 		sw = Stopwatch.createStarted();
 		for (int x = 0; x < Constants.EXTENDED_SCENE_SIZE >> 3; ++x)
 		{
@@ -1927,12 +1878,36 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 			{
 				Zone zone = newZones[x][z];
 
-				if (!zone.initialized)
+				if (zone.initialized)
 				{
-					mapUploader.uploadZone(scene, zone, x, z);
+					continue;
 				}
+
+				VBO o = null, a = null;
+				int sz = zone.sizeO * Zone.VERT_SIZE * 3;
+				if (sz > 0)
+				{
+					o = new VBO(sz);
+					o.init(GL_STATIC_DRAW);
+					o.map();
+				}
+
+				sz = zone.sizeA * Zone.VERT_SIZE * 3;
+				if (sz > 0)
+				{
+					a = new VBO(sz);
+					a.init(GL_STATIC_DRAW);
+					a.map();
+				}
+
+				zone.setBuffers(o, a);
+
+				mapUploader.uploadZone(scene, zone, x, z);
+
+				zone.unmap();
 			}
 		}
+
 		log.debug("Scene upload time {}", sw);
 
 		nextZones = newZones;
@@ -1996,45 +1971,31 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 		}
 
 		// allocate buffers for zones which require upload
-		CountDownLatch latch = new CountDownLatch(1);
-		clientThread.invoke(() ->
+		for (int x = 0; x < ctx.sizeX; ++x)
 		{
-			for (int x = 0; x < ctx.sizeX; ++x)
+			for (int z = 0; z < ctx.sizeZ; ++z)
 			{
-				for (int z = 0; z < ctx.sizeZ; ++z)
+				Zone zone = ctx.zones[x][z];
+
+				VBO o = null, a = null;
+				int sz = zone.sizeO * Zone.VERT_SIZE * 3;
+				if (sz > 0)
 				{
-					Zone zone = ctx.zones[x][z];
-
-					VBO o = null, a = null;
-					int sz = zone.sizeO * Zone.VERT_SIZE * 3;
-					if (sz > 0)
-					{
-						o = new VBO(sz);
-						o.init(GL_STATIC_DRAW);
-						o.map();
-					}
-
-					sz = zone.sizeA * Zone.VERT_SIZE * 3;
-					if (sz > 0)
-					{
-						a = new VBO(sz);
-						a.init(GL_STATIC_DRAW);
-						a.map();
-					}
-
-					zone.init(o, a);
+					o = new VBO(sz);
+					o.init(GL_STATIC_DRAW);
+					o.map();
 				}
-			}
 
-			latch.countDown();
-		});
-		try
-		{
-			latch.await();
-		}
-		catch (InterruptedException e)
-		{
-			throw new RuntimeException(e);
+				sz = zone.sizeA * Zone.VERT_SIZE * 3;
+				if (sz > 0)
+				{
+					a = new VBO(sz);
+					a.init(GL_STATIC_DRAW);
+					a.map();
+				}
+
+				zone.setBuffers(o, a);
+			}
 		}
 
 		for (int x = 0; x < ctx.sizeX; ++x)
@@ -2044,6 +2005,8 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 				Zone zone = ctx.zones[x][z];
 
 				mapUploader.uploadZone(scene, zone, x, z);
+
+				zone.unmap();
 			}
 		}
 	}
@@ -2095,6 +2058,12 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 		}
 		nextRoofChanges = null;
 
+		for(Zone zone : deferredFreeZones)
+		{
+			zone.free();
+		}
+		deferredFreeZones.clear();
+
 		ctx.zones = nextZones;
 		nextZones = null;
 
@@ -2107,7 +2076,7 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 
 				if (!zone.initialized)
 				{
-					zone.unmap();
+					zone.initialize();
 					zone.initialized = true;
 				}
 			}
@@ -2133,7 +2102,7 @@ public class GpuPlugin extends Plugin implements DrawCallbacks
 
 				if (!zone.initialized)
 				{
-					zone.unmap();
+					zone.initialize();
 					zone.initialized = true;
 				}
 			}
